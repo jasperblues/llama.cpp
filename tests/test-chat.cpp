@@ -9929,6 +9929,78 @@ static void test_tool_calls_keep_to_parallel_tool_calls() {
     assert_equals(false, accepts(named, true, ping + "\n" + pong));
 }
 
+static void test_tool_calls_required_come_first() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
+
+    common_chat_templates_inputs base;
+    base.messages = { message_user };
+    base.tools = {
+        { "ping", "Ping", R"({"type":"object","properties":{}})" },
+        { "pong", "Pong", R"({"type":"object","properties":{}})" },
+    };
+    base.add_generation_prompt = true;
+    base.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    const std::string ping  = "<tool_call>\n{\"name\": \"ping\", \"arguments\": {}}\n</tool_call>";
+    const std::string think = "<think>\nA ping.\n</think>\n\n";
+    // a required call's grammar is not lazy: it constrains the whole output, after the generation prompt
+    auto accepts = [&](const common_chat_tool_choice & choice, const std::string & output) {
+        auto inputs        = base;
+        inputs.tool_choice = choice;
+        auto params        = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(false, params.grammar_lazy);
+        auto grammar = build_grammar(params.grammar);
+        return match_string_detailed(fake_tokenize({}, params.generation_prompt + output), grammar.get()).success;
+    };
+    const common_chat_tool_choice required = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    const common_chat_tool_choice named    = common_chat_tool_choice_parse_oaicompat(
+        json{{"type", "function"}, {"function", {{"name", "ping"}}}}, base.tools);
+
+    for (const auto & choice : { required, named }) {
+        // no free text before a required call, which could otherwise run on and never reach it
+        assert_equals(true, accepts(choice, ping));
+        assert_equals(false, accepts(choice, "Hello.\n" + ping));
+        // the reasoning may come first
+        assert_equals(true, accepts(choice, think + ping));
+        assert_equals(false, accepts(choice, think + "Hello.\n" + ping));
+    }
+
+    // reasoning_format=none: the template's reasoning block is content, and is all that may come first
+    base.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+    assert_equals(true, accepts(required, ping));
+    assert_equals(true, accepts(required, think + ping));
+    assert_equals(false, accepts(required, "Hello.\n" + ping));
+    assert_equals(false, accepts(required, think + "Hello.\n" + ping));
+    {
+        // a partial call start that shares a prefix with <think> is not content
+        auto inputs        = base;
+        inputs.tool_choice = required;
+        auto params        = common_chat_templates_apply(tmpls.get(), inputs);
+        auto parser_params = common_chat_parser_params(params);
+        auto msg           = common_chat_peg_parse(params.parser, common_chat_input("<t"), true, parser_params);
+        assert_equals(std::string(), msg.content);
+    }
+    base.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    // continuing the assistant's text: that text is already in the prompt, before the call
+    base.messages               = { message_user, simple_assist_msg("Let me check.") };
+    base.add_generation_prompt  = false;
+    base.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+    assert_equals(true, accepts(required, "\n" + ping));
+
+    // the generation prompt opens the reasoning, and space may come after its end
+    base.messages               = { message_user };
+    base.add_generation_prompt  = true;
+    base.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+    tmpls = read_templates("models/templates/NVIDIA-Nemotron-Nano-v2.jinja");
+    for (auto format : { COMMON_REASONING_FORMAT_DEEPSEEK, COMMON_REASONING_FORMAT_NONE }) {
+        base.reasoning_format = format;
+        const std::string output = "<TOOLCALL>[{\"name\": \"ping\", \"arguments\": {}}]</TOOLCALL>";
+        assert_equals(true, accepts(required, "A ping.\n</think>\n\n" + output));
+    }
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10412,6 +10484,7 @@ int main(int argc, char ** argv) {
         test_prompt_parts();
         test_tool_choice_prompt_hints();
         test_tool_calls_keep_to_parallel_tool_calls();
+        test_tool_calls_required_come_first();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

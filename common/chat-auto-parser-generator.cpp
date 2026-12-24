@@ -206,6 +206,26 @@ common_peg_parser analyze_tools::build_parser(parser_build_context & ctx) const 
     }
 }
 
+// The content before the tool calls. Free text before a required call could run on and never reach it, so there is
+// none, as in the gemma4 and harmony parsers. Only what the template itself puts first is kept: its reasoning block
+// when reasoning is left in the content (reasoning_format none), and the assistant text being continued, which is
+// already in the prompt.
+static common_peg_parser content_before_calls(parser_build_context & ctx, const common_peg_parser & until_call) {
+    auto & p = ctx.p;
+    if (ctx.inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED ||
+        ctx.inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+        return p.optional(p.content(until_call));
+    }
+    const auto & r = *ctx.reasoning;
+    if (!ctx.extracting_reasoning && r.mode != reasoning_mode::NONE && !r.end.empty()) {
+        auto start = r.start.empty() ? p.eps() : p.optspace(r.start);
+        auto block = start + p.until(trim_whitespace(r.end)) + p.optspace(r.end);
+        // peek first: a partial call start with the same prefix as r.start must not stream as content
+        return p.optional(p.peek(start) + p.content(block)) + p.space();
+    }
+    return p.space();
+}
+
 common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_context & ctx) const {
     auto &       p           = ctx.p;
     const auto & inputs      = ctx.inputs;
@@ -249,7 +269,7 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
         tool_start = format.per_call_start;
     }
 
-    return ctx.reasoning_parser + p.optional(p.content(p.until(tool_start))) + tools_parser + p.end();
+    return ctx.reasoning_parser + content_before_calls(ctx, p.until(tool_start)) + tools_parser + p.end();
 }
 
 common_peg_parser analyze_tools::build_func_parser(common_chat_peg_builder & p, const std::string & name,
@@ -368,7 +388,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
     auto        content_before_tools = trigger_marker.empty() ? p.eps() : p.until(trigger_marker);
-    return ctx.reasoning_parser + p.optional(p.content(content_before_tools)) + tool_calls + p.end();
+    return ctx.reasoning_parser + content_before_calls(ctx, content_before_tools) + tool_calls + p.end();
 }
 
 common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_context & ctx) const {
@@ -489,7 +509,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
     auto        content_before_tools = trigger_marker.empty() ? p.eps() : p.until(trigger_marker);
-    return ctx.reasoning_parser + p.optional(p.content(content_before_tools)) + tool_calls + p.end();
+    return ctx.reasoning_parser + content_before_calls(ctx, content_before_tools) + tool_calls + p.end();
 }
 
 }  // namespace autoparser
